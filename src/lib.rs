@@ -108,6 +108,8 @@ pub fn init_logging(
         .try_init()
         .map_err(|e| anyhow!("初始化 tracing 失敗（可能已初始化過）：{}", e))?;
 
+    log_panics::init();
+
     Ok(LogGuards { _non_blocking_guard: guard })
 }
 
