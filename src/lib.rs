@@ -68,9 +68,9 @@ pub fn init_logging(
 ) -> Result<LogGuards> {
     // 1) 檔案路徑檢查
     let path = PathBuf::from(log_file);
-    if !path.is_absolute() {
-        return Err(anyhow!("Invalid log file: 必須是絕對路徑，如 /var/log/app/app.log"));
-    }
+//    if !path.is_absolute() {
+//        return Err(anyhow!("Invalid log file: 必須是絕對路徑，如 /var/log/app/app.log"));
+//    }
 
     // 2) 解析等級（tracing::Level）
     let level: Level = parse_level_to_tracing_level(log_level)?;
