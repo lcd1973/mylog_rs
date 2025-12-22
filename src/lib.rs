@@ -1,22 +1,59 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use std::{fs, path::{Path, PathBuf}};
-use tracing::Level;
+use tracing::{Level, Event};
 use tracing_subscriber::{
-    fmt::{format::Writer, time::FormatTime},
-    prelude::*,                 // ★ 帶入 .with() 與 .with_filter()
+    fmt::{self, format::Writer, FormatEvent, FormatFields},
+    prelude::*,
     util::SubscriberInitExt,
+    registry::LookupSpan,
 };
-use tracing_subscriber::filter::LevelFilter as TSLevelFilter; // 避免名稱混淆
+use tracing_subscriber::filter::LevelFilter as TSLevelFilter;
 use logroller::{LogRollerBuilder, Rotation, RotationAge, TimeZone};
 
-struct LocalTimer;
-impl FormatTime for LocalTimer {
-    fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
-        write!(w, "{}", Local::now().format("%Y-%m-%d %H:%M:%S"))
+// --- 新增：自定義格式化結構體 ---
+struct MyCustomFormatter;
+
+impl<S, N> FormatEvent<S, N> for MyCustomFormatter
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &fmt::FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> std::fmt::Result {
+        let meta = event.metadata();
+
+        // 1. 輸出時間 (YYYY-MM-DD HH:MM:SS)
+        write!(writer, "{} ", Local::now().format("%H:%M:%S"))?;
+
+        // 2. 輸出 Level (例如 INFO)
+        write!(writer, "{:>5} ", meta.level())?;
+
+        // 3. 處理檔名：只取最後一個元件 (檔名)，排除路徑
+        if let Some(file) = meta.file() {
+            let filename = file.split(['/', '\\']).last().unwrap_or(file);
+            write!(writer, "{}", filename)?;
+        }
+
+        // 4. 輸出行號
+        if let Some(line) = meta.line() {
+            write!(writer, ":{}: ", line)?;
+        } else {
+            write!(writer, ": ")?;
+        }
+
+        // 5. 輸出實際的 Log 訊息內容
+        ctx.format_fields(writer.by_ref(), event)?;
+
+        writeln!(writer)
     }
 }
 
+// 原有的輔助函式保持不變...
 fn ensure_parent_dir_exists(abs_log_file: &Path) -> Result<()> {
     let dir = abs_log_file.parent().ok_or_else(|| anyhow!("`{}` 沒有父目錄", abs_log_file.display()))?;
     if !dir.as_os_str().is_empty() && dir != Path::new("/") {
@@ -38,7 +75,7 @@ fn parse_level_to_tracing_level(s: &str) -> Result<Level> {
     Ok(lv)
 }
 
-/// 回傳一個 fmt layer（讓編譯器自行推斷層型別）
+/// 修改後的 build_fmt_layer
 fn build_fmt_layer<W>(
     writer: W,
     _log_pattern: &str,
@@ -46,16 +83,14 @@ fn build_fmt_layer<W>(
 where
     W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
+    // 使用 .event_format(MyCustomFormatter) 取代原本的 with_file/with_timer 等
     tracing_subscriber::fmt::layer()
         .with_writer(writer)
-        .with_timer(LocalTimer)
-        .with_level(true)
-        .with_target(false)
-        .with_file(true)
-        .with_line_number(true)
-        .with_ansi(false)
+        .event_format(MyCustomFormatter) 
+        .with_ansi(false) // 檔案輸出通常不建議帶 ANSI 色彩碼
 }
 
+// init_logging 與 LogGuards 保持不變
 pub struct LogGuards {
     _non_blocking_guard: tracing_appender::non_blocking::WorkerGuard,
 }
@@ -66,19 +101,10 @@ pub fn init_logging(
     log_keep_days: usize,
     log_pattern: &str,
 ) -> Result<LogGuards> {
-    // 1) 檔案路徑檢查
     let path = PathBuf::from(log_file);
-//    if !path.is_absolute() {
-//        return Err(anyhow!("Invalid log file: 必須是絕對路徑，如 /var/log/app/app.log"));
-//    }
-
-    // 2) 解析等級（tracing::Level）
     let level: Level = parse_level_to_tracing_level(log_level)?;
-
-    // 3) 確保目錄存在
     ensure_parent_dir_exists(&path)?;
 
-    // 4) 建立 logroller（兩個參數都給 &Path）
     let dir: &Path = path.parent().unwrap();
     let filename_str = path
         .file_name()
@@ -90,30 +116,26 @@ pub fn init_logging(
     let roller = LogRollerBuilder::new(dir, filename_path)
         .rotation(Rotation::AgeBased(RotationAge::Daily))
         .time_zone(TimeZone::Local)
-        .max_keep_files(u64::try_from(log_keep_days).unwrap()) // usize -> u64
+        .max_keep_files(u64::try_from(log_keep_days).unwrap())
         .build()
         .with_context(|| "建立 logroller 失敗")?;
 
-    // 5) non_blocking 包裝
     let (non_blocking, guard) = tracing_appender::non_blocking(roller);
 
-    // 6) 建立 fmt layer，並在「此層」套用等級過濾（per-layer filter）
     let fmt_layer_filtered =
         build_fmt_layer(non_blocking, log_pattern)
-            .with_filter(TSLevelFilter::from_level(level));  // ★ 取代 with_max_level
+            .with_filter(TSLevelFilter::from_level(level));
 
-    // 7) 安裝全域 subscriber —— 只掛單一層，型別界線單純
     tracing_subscriber::registry()
         .with(fmt_layer_filtered)
         .try_init()
-        .map_err(|e| anyhow!("初始化 tracing 失敗（可能已初始化過）：{}", e))?;
+        .map_err(|e| anyhow!("初始化 tracing 失敗：{}", e))?;
 
     log_panics::init();
 
     Ok(LogGuards { _non_blocking_guard: guard })
 }
 
-/// Builder（同前）
 pub struct LoggingConfig<'a> {
     pub log_file: &'a str,
     pub log_level: &'a str,
